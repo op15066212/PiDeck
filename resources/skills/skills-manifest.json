@@ -71,8 +71,8 @@
     },
     {
       "name": "pideck/SKILL.md",
-      "sha256": "c810a45e5cb54f3b3385d5c55e6f9fa9fb94aa9911d9d19b8519e36ce765f6b4",
-      "bytes": 3364
+      "sha256": "e97f74cf0b3b4381e167702f45e56905be2ac451cc4820fc7ab444c553bdcccc",
+      "bytes": 3378
     },
     {
       "name": "pideck/verify-dtt.mjs",
