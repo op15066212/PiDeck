@@ -1,5 +1,5 @@
 import { messageEntryId } from "../../../utils/sessionCommands";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type RefObject, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { atom, useAtomValue, useSetAtom } from "jotai";
 import { selectAtom } from "jotai/utils";
 import type { AgentBackend, ChatMessage, ImageContent } from "../../../../../shared/types";
@@ -58,6 +58,7 @@ const NO_REVEAL_REQUEST_ATOM = atom<TimelineRevealRequest | undefined>(undefined
  */
 export type TurnRowProps = {
 	run: AgentRunItem;
+	outcomeOnly?: boolean;
 	/** 所属会话 id（转交给 live InterimAnswer） */
 	sessionId?: string;
 	/** 运行时后端（pi/dsh）：决定行头回复者署名；缺省 "pi"（旧调用方兼容） */
@@ -98,13 +99,8 @@ export type TurnRowProps = {
 	pendingHistoryMutation?: PendingHistoryMutation | null;
 };
 
-export const TurnRow = memo(function TurnRow(props: TurnRowProps) {
+function useTurnOutcome(props: TurnRowProps, rowRef: RefObject<HTMLElement | null>, displayItems: ReturnType<typeof buildTurnDisplay>, settleId?: string) {
 	const { run } = props;
-	const rowRef = useRef<HTMLElement | null>(null);
-	// 流式期间保持划选（MarkdownStream 每帧重渲染会挤掉浏览器选区，见 hook 头注释）。
-	// 挂在本轮容器上：live 正文与 settled 正文都在 rowRef 内，流式 churn 与 settle 换树都能覆盖。
-	useStreamSelectionPreserve(rowRef);
-
 	const isComplete = run.endedAt > 0;
 	// 结束判定不能依赖 isComplete：groupToolMessages 里 endedAt 永远是最后一条消息时间戳，
 	// 流式 run 也有空骨架消息（message_start/thinking 时创建），因此流式中 isComplete 恒为 true。
@@ -119,6 +115,143 @@ export const TurnRow = memo(function TurnRow(props: TurnRowProps) {
 	// （RespondingIndicator → StatusSuffix，与「正在执行命令…」同行），这里只在结束后显示，
 	// 否则同一个时间会在状态条和轮尾各跳一次。
 	const showDuration = isComplete && !isRunLive && duration > 0;
+	// 中间内容统一收进执行过程折叠容器（stepsVisible 整体控制显隐），
+	// 最终回答留在容器外常驻、永不折叠。
+	const finalItems = useMemo(() => displayItems.filter((item) => item.kind === "final-answer"), [displayItems]);
+	// 复制/收藏的正文口径只取最终回答（#601）：整轮聚合会把阶段性回复（「我先看一下…」）拼到
+	// 结论前面，用户复制出来的是过程而不是回答。没有最终回答的轮（中断/纯工具轮）回退整轮聚合，
+	// 否则操作栏会因为正文为空而整组消失。
+	const finalText = useMemo(
+		() =>
+			finalItems
+				.map((item) => visibleAssistantText(item.message.text))
+				.filter(Boolean)
+				.join("\n\n"),
+		[finalItems],
+	);
+	// 收集本轮所有 assistant 消息（按 run.items 的时序保持原始顺序）
+	const { assistantMessages, allImages, mergedText, containsImageGen, editableMessage, turnModel } = useMemo(() => {
+		const messages = run.items.filter((item): item is MessageItem => item.kind === "message" && item.message.role === "assistant");
+		const images: ImageContent[] = [];
+		for (const item of messages) {
+			if (item.message.images) images.push(...item.message.images);
+		}
+		// 整轮聚合正文：只作为「没有最终回答」时的回退（中断轮/纯工具轮），不再直接拿去复制。
+		// 不得作为编辑初值（issue #310）。
+		const merged = messages
+			.map((item) => visibleAssistantText(item.message.text))
+			.filter(Boolean)
+			.join("\n\n");
+		// 复制按钮要的纯文本**不在这里算**：`stripMarkdown` 需要解析整轮正文，
+		// 而流式期间 run.items 每 50ms 变一次——挂在 useMemo 里等于每帧对整轮正文跑一遍正则。
+		// 改成把 replyText 交给 CopyMenu，点「复制为文本」那一刻才算（见 CopyMenu 的 resolveText）。
+		// 本轮模型名：取最后一条带 model 的 assistant 消息（同轮内一般同源），显示在底部耗时行。
+		let model: ChatMessage["model"];
+		for (let index = messages.length - 1; index >= 0 && !model; index -= 1) {
+			model = messages[index]?.message.model;
+		}
+		return {
+			assistantMessages: messages,
+			allImages: images,
+			mergedText: merged,
+			containsImageGen: messages.some((item) => Boolean(item.message.meta?.imageGen)),
+			// 收藏与删除的身份锚点：最后一条有可见正文的 assistant 消息（与 replyText 同源指向它）
+			editableMessage: pickEditableAssistantMessage(messages),
+			turnModel: model,
+		};
+	}, [run.items]);
+	// 复制/收藏口径：有最终回答就只给最终回答（#601），否则回退整轮聚合。
+	const replyText = finalText || mergedText;
+	// 复制为文本需要 `stripMarkdown` 解析完整正文，只在用户点
+	// 「复制为文本」那一刻才需要。走 useLazyValue 推迟到点击时算，流式期间不再每 50ms 跑一遍。
+	const resolvePlainText = useLazyValue(() => (replyText ? stripMarkdown(replyText) : ""), [replyText]);
+	// 收藏身份与右键菜单同源（会话 + 消息 id）：星标显示实心即表示这条回复已在收藏里，再点即取消。
+	const replyMessageId = editableMessage?.message.id ?? null;
+	const replyFavoriteKey = replyMessageId ? favoriteMessageKey(props.sessionId ?? null, replyMessageId) : null;
+	const replyFavorited = replyFavoriteKey ? (props.favoritedMessageKeys?.has(replyFavoriteKey) ?? false) : false;
+	// 只在本轮结束后显示：流式期间模型名跟着正文一起长出来，既干扰阅读也像「已经定稿」的断言；
+	// 回看历史轮用的是哪个模型只关心定论，故与固定耗时（showDuration 的非 live 分支）同一时机出现。
+	const showTurnModel = !isRunLive && Boolean(turnModel);
+
+	const deleteMessage = () => {
+		const targetId = assistantMessages.at(-1)?.message.id;
+		if (targetId) props.onDeleteMessage?.(targetId, messageEntryId(assistantMessages.at(-1)?.message));
+	};
+	// 助手回复编辑/删除的即时反馈：本轮即 pending 目标时动作栏转 spinner（重发/fork 目标是
+	// 用户消息，不点亮这一行——气泡自有 spinner）。
+	const pendingAssistantKind = props.pendingHistoryMutation && (props.pendingHistoryMutation.kind === "edit" || props.pendingHistoryMutation.kind === "delete") && runContainsMessage(run, props.pendingHistoryMutation.messageId) ? props.pendingHistoryMutation.kind : null;
+	return {
+		allImages,
+		content: (
+			<>
+				{/* 最终回答：本轮最后一条 assistant 文本，常驻、永不折叠 */}
+				{finalItems.map((item) => (
+					<div key={item.id} data-final-answer={run.id} data-message-id={item.id}>
+						<FinalAnswer sessionId={props.sessionId} message={item.message} images={allImages} isStreaming={props.isStreaming ?? false} settle={settleId === item.id} onPreviewImage={props.onPreviewImage} onOpenExternal={props.onOpenExternal} onOpenFile={props.onOpenFile} />
+					</div>
+				))}
+
+				{/* 本轮产物：修改的文件 chip 行（与正文左对齐，细线分隔）。
+				    位置：正文之后、操作栏之前——「改了哪些文件」属于本轮结论，
+				    而非下一轮的输入（旧实现在 composer 上方的常驻卡片里，与轮次脱节）。
+				    流式中不渲染：文件列表还在长，逐条冒出来会让正文区持续抖动。 */}
+				<TurnFileChanges run={run} streaming={isRunLive || Boolean(props.isStreaming)} onOpenFile={props.onOpenFile} onDiffFile={props.onDiffFile} />
+
+				<TurnRowActions
+					replyText={replyText}
+					containsImageGen={containsImageGen}
+					resolvePlainText={resolvePlainText}
+					targetRef={rowRef}
+					replyFavorited={replyFavorited}
+					replyMessageId={replyMessageId}
+					onFavoriteReply={props.onFavoriteReply}
+					onEnterMultiSelect={props.onEnterMultiSelect}
+					onForkReply={!props.isStreaming && !props.isRuntimeBusy && props.onForkAssistantTurn ? () => props.onForkAssistantTurn?.(props.forkNextUserMessage) : undefined}
+					onDeleteReply={!props.isStreaming && !props.isRuntimeBusy && Boolean(editableMessage?.message.id) && props.onDeleteMessage ? deleteMessage : undefined}
+					showDuration={showDuration}
+					duration={duration}
+					showTurnModel={showTurnModel}
+					turnModel={turnModel}
+					pendingKind={pendingAssistantKind}
+					revealOnHover={!props.isLatestRun}
+				/>
+			</>
+		),
+	};
+}
+
+/** 单视口只挂载回答和动作，不重复订阅过程组的折叠、跟随和跳转。 */
+function useTurnRowRef() {
+	const rowRef = useRef<HTMLElement | null>(null);
+	useStreamSelectionPreserve(rowRef);
+	return rowRef;
+}
+
+function FlatTurnOutcome(props: TurnRowProps) {
+	const rowRef = useTurnRowRef();
+	const displayItems = useMemo(() => buildTurnDisplay(props.run, { showThinking: props.showThinking, isComplete: !props.agentRunning, liveThinkingId: props.liveThinkingId }), [props.run, props.showThinking, props.agentRunning, props.liveThinkingId]);
+	const outcome = useTurnOutcome(props, rowRef, displayItems);
+	return (
+		<article ref={rowRef} className="turn-row group/turn mb-6 w-full min-w-0 max-w-full" data-message-id={props.run.id}>
+			<div className="flex min-w-0 flex-col gap-3 pt-3">{outcome.content}</div>
+		</article>
+	);
+}
+
+export const TurnRow = memo(function TurnRow(props: TurnRowProps) {
+	return props.outcomeOnly ? <FlatTurnOutcome {...props} /> : <FullTurnRow {...props} />;
+}, turnRowPropsEqual);
+
+function FullTurnRow(props: TurnRowProps) {
+	const { run } = props;
+	const rowRef = useTurnRowRef();
+
+	const isComplete = run.endedAt > 0;
+	// 结束判定不能依赖 isComplete：groupToolMessages 里 endedAt 永远是最后一条消息时间戳，
+	// 流式 run 也有空骨架消息（message_start/thinking 时创建），因此流式中 isComplete 恒为 true。
+	// 真实语义：agentRunning 期间（仅末轮）实时读数在状态条（2026-10 迁入），
+	// agent 空闲后才在行末显示固定值。
+	const isRunLive = Boolean(props.agentRunning);
 
 	// 扁平展示序列：Live 与 History 共用 msg-thinking-* 身份（liveThinkingId 命中即挂步）。
 	//
@@ -171,8 +304,6 @@ export const TurnRow = memo(function TurnRow(props: TurnRowProps) {
 		});
 	}, [props.sessionId, props.agentRunning, props.isStreaming, props.isLastAgentRun, lastInterimId, displayItems, liveTextActive]);
 
-	const processSummary = useMemo(() => buildProcessSummary(displayItems, isRunLive, liveInterimId), [displayItems, isRunLive, liveInterimId]);
-
 	// live plain 卸下 → settled Markdown 挂上：只给刚卸下的那条 id 打一次 settle 淡入。
 	const prevLiveIdRef = useRef<string | undefined>(undefined);
 	const [settleId, setSettleId] = useState<string | undefined>(undefined);
@@ -194,6 +325,12 @@ export const TurnRow = memo(function TurnRow(props: TurnRowProps) {
 	// 翻页会改变行首、React key 和 DOM 锚点，但不会产生一次新的回复。
 	const first = run.items[0];
 	const owner = first && ("messages" in first ? first.messages[0] : first.message)?.meta;
+	// A completed reply owns its total; the mounted slice only owns its local rows.
+	const indexedToolCount = !isRunLive && owner?.historyReplyFinished === true && typeof owner.historyReplyToolCount === "number" ? owner.historyReplyToolCount : undefined;
+	const processSummary = useMemo(() => {
+		const summary = buildProcessSummary(displayItems, isRunLive, liveInterimId);
+		return indexedToolCount === undefined ? summary : { ...summary, toolCount: indexedToolCount };
+	}, [displayItems, isRunLive, liveInterimId, indexedToolCount]);
 	const disclosureId = typeof owner?.historyReplyId === "string" ? "history:" + owner.historyReplyId : run.id;
 	const hasFinalAnswer = owner?.historyReplyFinished === true || displayItems.some((item) => item.kind === "final-answer");
 	// 流式对话行为设置（App 同步写入）+ 新一轮信号（composer 发送成功后 bump）。
@@ -251,20 +388,6 @@ export const TurnRow = memo(function TurnRow(props: TurnRowProps) {
 	}, [revealRequest, run, setStepsVisibleFromUser]);
 
 	// 中间内容（思考/工具/中间回答）与最终回答分组：
-	// 中间内容统一收进执行过程折叠容器（stepsVisible 整体控制显隐），
-	// 最终回答留在容器外常驻、永不折叠。
-	const finalItems = useMemo(() => displayItems.filter((item) => item.kind === "final-answer"), [displayItems]);
-	// 复制/收藏的正文口径只取最终回答（#601）：整轮聚合会把阶段性回复（「我先看一下…」）拼到
-	// 结论前面，用户复制出来的是过程而不是回答。没有最终回答的轮（中断/纯工具轮）回退整轮聚合，
-	// 否则操作栏会因为正文为空而整组消失。
-	const finalText = useMemo(
-		() =>
-			finalItems
-				.map((item) => visibleAssistantText(item.message.text))
-				.filter(Boolean)
-				.join("\n\n"),
-		[finalItems],
-	);
 	/* ── 过程组（唯一展示方式；平铺渲染已于 2027-02 下线） ──
 	 * 纯函数把扁平序列切成「中间回复 / 过程组 / 一级行」交替序列（见 timeline/groupTurnProcess.ts）。
 	 * 手风琴语义（与用户确认）：
@@ -323,60 +446,10 @@ export const TurnRow = memo(function TurnRow(props: TurnRowProps) {
 		syncLatestProcessGroup(latestProcessGroupId);
 	}, [flowSettings.expandLatestProcessGroup, stepsVisible, latestProcessGroupId, clearAutoProcessGroup, resetProcessGroups, syncLatestProcessGroup]);
 
-	// 收集本轮所有 assistant 消息（按 run.items 的时序保持原始顺序）
-	const { assistantMessages, allImages, mergedText, containsImageGen, editableMessage, turnModel } = useMemo(() => {
-		const messages = run.items.filter((item): item is MessageItem => item.kind === "message" && item.message.role === "assistant");
-		const images: ImageContent[] = [];
-		for (const item of messages) {
-			if (item.message.images) images.push(...item.message.images);
-		}
-		// 整轮聚合正文：只作为「没有最终回答」时的回退（中断轮/纯工具轮），不再直接拿去复制。
-		// 不得作为编辑初值（issue #310）。
-		const merged = messages
-			.map((item) => visibleAssistantText(item.message.text))
-			.filter(Boolean)
-			.join("\n\n");
-		// 复制按钮要的纯文本**不在这里算**：`stripMarkdown` 需要解析整轮正文，
-		// 而流式期间 run.items 每 50ms 变一次——挂在 useMemo 里等于每帧对整轮正文跑一遍正则。
-		// 改成把 replyText 交给 CopyMenu，点「复制为文本」那一刻才算（见 CopyMenu 的 resolveText）。
-		// 本轮模型名：取最后一条带 model 的 assistant 消息（同轮内一般同源），显示在底部耗时行。
-		let model: ChatMessage["model"];
-		for (let index = messages.length - 1; index >= 0 && !model; index -= 1) {
-			model = messages[index]?.message.model;
-		}
-		return {
-			assistantMessages: messages,
-			allImages: images,
-			mergedText: merged,
-			containsImageGen: messages.some((item) => Boolean(item.message.meta?.imageGen)),
-			// 收藏与删除的身份锚点：最后一条有可见正文的 assistant 消息（与 replyText 同源指向它）
-			editableMessage: pickEditableAssistantMessage(messages),
-			turnModel: model,
-		};
-	}, [run.items]);
-	// 复制/收藏口径：有最终回答就只给最终回答（#601），否则回退整轮聚合。
-	const replyText = finalText || mergedText;
-	// 复制为文本需要 `stripMarkdown` 解析完整正文，只在用户点
-	// 「复制为文本」那一刻才需要。走 useLazyValue 推迟到点击时算，流式期间不再每 50ms 跑一遍。
-	const resolvePlainText = useLazyValue(() => (replyText ? stripMarkdown(replyText) : ""), [replyText]);
-	// 收藏身份与右键菜单同源（会话 + 消息 id）：星标显示实心即表示这条回复已在收藏里，再点即取消。
-	const replyMessageId = editableMessage?.message.id ?? null;
-	const replyFavoriteKey = replyMessageId ? favoriteMessageKey(props.sessionId ?? null, replyMessageId) : null;
-	const replyFavorited = replyFavoriteKey ? (props.favoritedMessageKeys?.has(replyFavoriteKey) ?? false) : false;
-	// 只在本轮结束后显示：流式期间模型名跟着正文一起长出来，既干扰阅读也像「已经定稿」的断言；
-	// 回看历史轮用的是哪个模型只关心定论，故与固定耗时（showDuration 的非 live 分支）同一时机出现。
-	const showTurnModel = !isRunLive && Boolean(turnModel);
-
+	const outcome = useTurnOutcome(props, rowRef, displayItems, settleId);
+	const { allImages } = outcome;
 	const showReplyLoading = allImages.length === 0 && shouldShowReplyLoading(displayItems, isRunLive, liveInterimId);
 	if (!showReplyLoading && displayItems.length === 0 && allImages.length === 0) return null;
-
-	const deleteMessage = () => {
-		const targetId = assistantMessages.at(-1)?.message.id;
-		if (targetId) props.onDeleteMessage?.(targetId, messageEntryId(assistantMessages.at(-1)?.message));
-	};
-	// 助手回复编辑/删除的即时反馈：本轮即 pending 目标时动作栏转 spinner（重发/fork 目标是
-	// 用户消息，不点亮这一行——气泡自有 spinner）。
-	const pendingAssistantKind = props.pendingHistoryMutation && (props.pendingHistoryMutation.kind === "edit" || props.pendingHistoryMutation.kind === "delete") && runContainsMessage(run, props.pendingHistoryMutation.messageId) ? props.pendingHistoryMutation.kind : null;
 
 	return (
 		<article
@@ -431,41 +504,11 @@ export const TurnRow = memo(function TurnRow(props: TurnRowProps) {
 				{/* Live 正文：折叠容器外常显，确保流式 DOM 可采样、不被 Collapsible 卸载 */}
 				{liveInterimId && props.sessionId && <InterimAnswer mode="live" sessionId={props.sessionId} hidden={false} isStreaming={Boolean(props.isStreaming || props.agentRunning || liveInterimId)} onOpenExternal={props.onOpenExternal} onOpenFile={props.onOpenFile} />}
 
-				{/* 最终回答：本轮最后一条 assistant 文本，常驻、永不折叠 */}
-				{finalItems.map((item) => (
-					<div key={item.id} data-final-answer={run.id} data-message-id={item.id}>
-						<FinalAnswer message={item.message} images={allImages} isStreaming={props.isStreaming ?? false} settle={settleId === item.id} onPreviewImage={props.onPreviewImage} onOpenExternal={props.onOpenExternal} onOpenFile={props.onOpenFile} />
-					</div>
-				))}
-
-				{/* 本轮产物：修改的文件 chip 行（与正文左对齐，细线分隔）。
-				    位置：正文之后、操作栏之前——「改了哪些文件」属于本轮结论，
-				    而非下一轮的输入（旧实现在 composer 上方的常驻卡片里，与轮次脱节）。
-				    流式中不渲染：文件列表还在长，逐条冒出来会让正文区持续抖动。 */}
-				<TurnFileChanges run={run} streaming={isRunLive || Boolean(props.isStreaming)} onOpenFile={props.onOpenFile} onDiffFile={props.onDiffFile} />
-
-				<TurnRowActions
-					replyText={replyText}
-					containsImageGen={containsImageGen}
-					resolvePlainText={resolvePlainText}
-					targetRef={rowRef}
-					replyFavorited={replyFavorited}
-					replyMessageId={replyMessageId}
-					onFavoriteReply={props.onFavoriteReply}
-					onEnterMultiSelect={props.onEnterMultiSelect}
-					onForkReply={!props.isStreaming && !props.isRuntimeBusy && props.onForkAssistantTurn ? () => props.onForkAssistantTurn?.(props.forkNextUserMessage) : undefined}
-					onDeleteReply={!props.isStreaming && !props.isRuntimeBusy && Boolean(editableMessage?.message.id) && props.onDeleteMessage ? deleteMessage : undefined}
-					showDuration={showDuration}
-					duration={duration}
-					showTurnModel={showTurnModel}
-					turnModel={turnModel}
-					pendingKind={pendingAssistantKind}
-					revealOnHover={!props.isLatestRun}
-				/>
+				{outcome.content}
 			</div>
 		</article>
 	);
-}, turnRowPropsEqual);
+}
 
 /**
  * TurnRow 自定义 memo 比较（阶段 0：历史 run 跳过重渲染）。
@@ -479,6 +522,7 @@ export const TurnRow = memo(function TurnRow(props: TurnRowProps) {
  */
 function turnRowPropsEqual(prev: TurnRowProps, next: TurnRowProps): boolean {
 	// 流式 run：Live AnswerOutput 随 atom 更新；父级仍需在 isStreaming 边沿重渲染折叠态。
+	if (prev.outcomeOnly !== next.outcomeOnly) return false;
 	if (prev.isStreaming || next.isStreaming) return false;
 	if (!sameAgentRunForRender(prev.run, next.run)) return false;
 	return (

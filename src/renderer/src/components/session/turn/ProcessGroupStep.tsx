@@ -108,7 +108,7 @@ function runningGroupLabel(kind: ToolActivityCategory | undefined): string {
  * - 组内含扩展输出时追加扩展段（用户决策 2026-10：appendEntry 折进过程组后组头要有踪迹）；
  * - `counts` 为空且无扩展 = 组内只有思考（无工具活动）→「已完成分析」；纯扩展组只报扩展段。
  */
-function doneGroupLabel(group: Extract<TurnProcessNode, { kind: "group" }>): string {
+function doneGroupLabel(group: Pick<ProcessGroupStepProps["group"], "counts" | "extensionCount">): string {
 	const kinds = topActivityKinds(group.counts, 3);
 	const extension = group.extensionCount > 0 ? extensionLabel(group.extensionCount) : "";
 	if (kinds.length === 0) return extension || t("timeline.processGroup.analyzed");
@@ -153,16 +153,110 @@ const TAIL_SCREEN_ROWS = Math.ceil(GROUP_MAX_HEIGHT / 28);
 // 单屏约 19 行；短组直接自然排版，长组保留虚拟化和相同的行节点。
 const GROUP_VIRTUAL_MIN_ROWS = 20;
 
+/** 两种视口共用组头，索引态只需类别直方图，实时态另有正在运行的成员。 */
+export function ProcessGroupHead(
+	props: Pick<ProcessGroupStepProps, "running" | "open" | "onToggle"> & {
+		group: Pick<ProcessGroupStepProps["group"], "counts" | "extensionCount" | "members">;
+		bodyId?: string;
+	},
+) {
+	const topKind = topActivityKinds(props.group.counts, 1)[0];
+	// 运行中的「正在…」必须用**当前**工具类别，不能用 topKind（整组摘要）：
+	// 组内从搜索切到读取后，摘要仍是搜索 → 组头写「正在搜索代码」，右侧实时详情却是
+	// 「正在读取 main.ts」，同一行自相矛盾（2026-08 审计）。已结束的组头仍用摘要。
+	const runningTool = props.running ? lastRunningTool(props.group.members) : undefined;
+	const runningKind = runningTool ? toolActivityCategory(getToolName(runningTool)) : undefined;
+	const headKind = props.running ? runningKind : topKind;
+	// 纯扩展组（无工具类别）：已结束用 Puzzle 标识来源；运行中退回 Sparkles（无工具活动可报）。
+	const Icon = headKind ? CATEGORY_ICONS[headKind] : !props.running && props.group.extensionCount > 0 ? Puzzle : Sparkles;
+	// 实时详情只对「运行中且收起」的组有意义：
+	// - 结束后组头是类别摘要，不再报「正在执行…」；
+	// - 展开后组体里就有那条运行中的工具行（命令 + 状态 + 活秒表），组头再报一遍同一命令，
+	//   等于同一行「执行 …」在一屏里出现两次，长命令还会铺满整行挤压右侧 chevron
+	//   （2026-11 用户截图反馈）。收起时组体不可见，组头才是唯一的实时线索。
+	const detail = props.running && !props.open ? lastToolDetail(runningTool) : undefined;
+	const runningLabel = props.running ? runningGroupLabel(runningKind) : "";
+	const doneLabel = props.running ? "" : doneGroupLabel(props.group);
+
+	/* 组头：w-full 占满内容列（与流式输出同宽），hover 底色因此铺满整行；
+			    内部与现有过程行同构：22px 类别图标方块 → 文案 → chevron，左对齐右侧留白。
+			    尺寸规则（2026 用户反馈修正）：组头**不得小于组体里的行**——成员行是
+			    text-chat-row（正文 −2px，默认档 13px）/min-h-7/图标 16px，组头取同档才不会出现
+			    「容器比内容小」的倒置层级。
+			    轨道规则（2026-08）：组头与整个过程层都在**会话正文轨道**上（字号由 --font-size-chat
+			    派生，见 foundation.css 的 --font-size-chat-row/-detail/-micro），随「会话正文字号」
+			    缩放、**不随界面字号**。因此这里用 min-h-7 而不是固定 h-7：字号放大后固定高度会裁切行。
+			    自重规则（2026-08 用户反馈「组头喧宾夺主」修正）：降权只能走**颜色 / 填充 / 字重**，
+			    **不得再靠缩小字号**（那会退回上面的倒置）。
+			      ① 不填色：类别图标方块去掉底色，只留图标；运行中保留工具身份色作为「正在跑」信号。
+			      ④ 静止降色：标签 text-tertiary（#636b79，对白底 5.37:1，过 WCAG AA），hover 回 secondary。
+			         **不用 opacity**——text-secondary 压到 60% 实测只有约 2.87:1，不过 AA。
+			      ② 降字重：标签 600 → 500（font-medium）。降之前组头是**整轮唯一的 600**：
+			         大折叠栏胶囊与「显示更早」都是 500，过程行与正文都是 400 —— 也就是说它是
+			         一屏里最粗的一行，这才是「比中间回复还重」的机械原因。降到 500 后与胶囊同档。
+			         不再降到 400：那样组头与成员行完全同权，只剩颜色可区分，会失去「这是一组」的形态。
+			         hover **不改字重**（CJK 下字重变化会改宽度，导致行内 chevron 抖动）；
+			         hover 已有颜色 + 底色两重反馈。
+			    于是层级由字重（500 vs 400）+ 颜色承担，中间回复（text-chat，默认 15px / text-primary）成为正文主角。
+			    回归守卫：tests/processGroupRendering.test.mjs「组头不得靠填充/字号抢戏」。
+			    data-process-group-head 是 e2e/结构测试的稳定锚点（组头、组体、内容各一个）。 */
+	return (
+		<button
+			type="button"
+			data-process-group-head=""
+			className="flex min-h-7 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md pl-1 pr-2 text-left text-chat-row font-medium text-text-tertiary transition-colors duration-fast hover:bg-[color:color-mix(in_srgb,var(--color-text-primary)_4%,transparent)] hover:text-text-secondary focus-visible:-outline-offset-[var(--space-1)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+			aria-expanded={props.open}
+			aria-controls={props.bodyId}
+			onClick={() => props.onToggle(!props.open)}
+		>
+			{/* 类别图标：① 不填色——运行中 = 工具身份色图标，已结束 = 中性灰，
+				    两者都不再有底色（底色曾是整屏唯一的实心块，正是「喧宾夺主」的来源） */}
+			<span aria-hidden="true" className={`grid size-[22px] shrink-0 place-items-center rounded-md ${props.running ? "text-[var(--color-tool)]" : "text-text-tertiary"}`}>
+				<Icon size={14} aria-hidden="true" />
+			</span>
+			{props.running ? (
+				/* 文本段：主标签（text-chat-row）与「·」后的 12px 等宽实时详情必须共基线，
+					   否则详情整体高出约 3px、看起来「没纵向居中」（原理解释见 RowText）。
+					   伸缩分工固定：标签 shrink-0（状态词永远完整可读，不被长命令压成省略号），
+					   详情 flex-[1_1_auto] + truncate 吃掉剩余宽度并在尾部截断——
+					   两者都不设 min-w-0 收缩竞争，就不会出现「中间两个词挤在一起/互相盖住」。 */
+				<RowText className="flex-[1_1_auto]">
+					<ShimmerText text={runningLabel} className="shrink-0 whitespace-nowrap" />
+					{detail && (
+						<>
+							<span aria-hidden="true" className="shrink-0 text-text-faint">
+								{t("timeline.processGroup.separator")}
+							</span>
+							<span className="min-w-0 flex-[1_1_auto] truncate font-mono text-chat-detail font-normal text-text-tertiary">{detail}</span>
+						</>
+					)}
+				</RowText>
+			) : (
+				<span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{doneLabel}</span>
+			)}
+			<span aria-hidden="true" className="inline-flex shrink-0 text-text-faint">
+				<ChevronRight size={14} strokeWidth={2.4} aria-hidden="true" className={cn("transition-transform duration-base ease-out-quint", props.open && "rotate-90")} />
+			</span>
+		</button>
+	);
+}
+
 export const ProcessGroupStep = memo(function ProcessGroupStep(props: ProcessGroupStepProps) {
 	// 组体 id 走 useId：同页多组共存时 aria-controls 不会串。
 	const bodyId = useId();
 
 	const parentScope = useContext(ReadingScope);
 	const groupScope = useMemo(() => nestedReadingScope(parentScope, "process-group", props.group.id), [parentScope, props.group.id]);
-	const resetInnerReading = useResetReadingScope(groupScope);
+	const resetGroupScope = useResetReadingScope(groupScope);
 	const pendingInnerReset = useRef(false);
 	const [memberGeneration, setMemberGeneration] = useState(0);
 	const [memberExpansion, setExpandedMembers] = useReadingState("steps", props.group.id, groupScope);
+	// 显式收起时重置成员展开批次；虚拟化重挂仍复用阅读域。
+	const resetInnerReading = useCallback(() => {
+		// 没有 ReadingSession 时成员展开批次由本地保存，需单独清空。
+		resetGroupScope();
+		setExpandedMembers(undefined);
+	}, [resetGroupScope, setExpandedMembers]);
 	const mounted = useMemo(() => boundMountedSteps(props.group.members, PROCESS_GROUP_MEMBER_LIMIT, memberExpansion), [props.group.members, memberExpansion]);
 
 	// ── 组体限高视口（滚动条隐藏）──
@@ -259,28 +353,10 @@ export const ProcessGroupStep = memo(function ProcessGroupStep(props: ProcessGro
 		}
 	}, [bodyPresence.mounted, resetInnerReading]);
 
-	const topKind = topActivityKinds(props.group.counts, 1)[0];
-	// 运行中的「正在…」必须用**当前**工具类别，不能用 topKind（整组摘要）：
-	// 组内从搜索切到读取后，摘要仍是搜索 → 组头写「正在搜索代码」，右侧实时详情却是
-	// 「正在读取 main.ts」，同一行自相矛盾（2026-08 审计）。已结束的组头仍用摘要。
-	const runningTool = props.running ? lastRunningTool(props.group.members) : undefined;
-	const runningKind = runningTool ? toolActivityCategory(getToolName(runningTool)) : undefined;
-	const headKind = props.running ? runningKind : topKind;
-	// 纯扩展组（无工具类别）：已结束用 Puzzle 标识来源；运行中退回 Sparkles（无工具活动可报）。
-	const Icon = headKind ? CATEGORY_ICONS[headKind] : !props.running && props.group.extensionCount > 0 ? Puzzle : Sparkles;
-	// 实时详情只对「运行中且收起」的组有意义：
-	// - 结束后组头是类别摘要，不再报「正在执行…」；
-	// - 展开后组体里就有那条运行中的工具行（命令 + 状态 + 活秒表），组头再报一遍同一命令，
-	//   等于同一行「执行 …」在一屏里出现两次，长命令还会铺满整行挤压右侧 chevron
-	//   （2026-11 用户截图反馈）。收起时组体不可见，组头才是唯一的实时线索。
-	const detail = props.running && !props.open ? lastToolDetail(runningTool) : undefined;
-	const runningLabel = props.running ? runningGroupLabel(runningKind) : "";
-	const doneLabel = props.running ? "" : doneGroupLabel(props.group);
-
 	const renderMember = (entry: TurnProcessEntry, fresh: boolean): ReactNode => {
 		// 组员有思考/工具/扩展输出三类（重试/错误是组边界，由分组层挡在外面）；其余分支兜底跳过。
 		if (entry.kind === "thinking-entry") {
-			return <ThinkingStep group={entry.group} hidden={false} stopped={!props.running} showThinking={props.showThinking} fresh={fresh} onOpenExternal={props.onOpenExternal} onOpenFile={props.onOpenFile} />;
+			return <ThinkingStep group={entry.group} sessionId={props.sessionId} hidden={false} stopped={!props.running} showThinking={props.showThinking} fresh={fresh} onOpenExternal={props.onOpenExternal} onOpenFile={props.onOpenFile} />;
 		}
 		if (entry.kind === "tool-entry") {
 			return <ToolStep group={entry.group} hidden={false} stopped={!props.running} sessionId={props.sessionId} onOpenFile={props.onOpenFile} />;
@@ -293,35 +369,12 @@ export const ProcessGroupStep = memo(function ProcessGroupStep(props: ProcessGro
 
 	return (
 		<div className="flex min-w-0 flex-col" data-process-group-id={props.group.id}>
-			{/* 组头：w-full 占满内容列（与流式输出同宽），hover 底色因此铺满整行；
-			    内部与现有过程行同构：22px 类别图标方块 → 文案 → chevron，左对齐右侧留白。
-			    尺寸规则（2026 用户反馈修正）：组头**不得小于组体里的行**——成员行是
-			    text-chat-row（正文 −2px，默认档 13px）/min-h-7/图标 16px，组头取同档才不会出现
-			    「容器比内容小」的倒置层级。
-			    轨道规则（2026-08）：组头与整个过程层都在**会话正文轨道**上（字号由 --font-size-chat
-			    派生，见 foundation.css 的 --font-size-chat-row/-detail/-micro），随「会话正文字号」
-			    缩放、**不随界面字号**。因此这里用 min-h-7 而不是固定 h-7：字号放大后固定高度会裁切行。
-			    自重规则（2026-08 用户反馈「组头喧宾夺主」修正）：降权只能走**颜色 / 填充 / 字重**，
-			    **不得再靠缩小字号**（那会退回上面的倒置）。
-			      ① 不填色：类别图标方块去掉底色，只留图标；运行中保留工具身份色作为「正在跑」信号。
-			      ④ 静止降色：标签 text-tertiary（#636b79，对白底 5.37:1，过 WCAG AA），hover 回 secondary。
-			         **不用 opacity**——text-secondary 压到 60% 实测只有约 2.87:1，不过 AA。
-			      ② 降字重：标签 600 → 500（font-medium）。降之前组头是**整轮唯一的 600**：
-			         大折叠栏胶囊与「显示更早」都是 500，过程行与正文都是 400 —— 也就是说它是
-			         一屏里最粗的一行，这才是「比中间回复还重」的机械原因。降到 500 后与胶囊同档。
-			         不再降到 400：那样组头与成员行完全同权，只剩颜色可区分，会失去「这是一组」的形态。
-			         hover **不改字重**（CJK 下字重变化会改宽度，导致行内 chevron 抖动）；
-			         hover 已有颜色 + 底色两重反馈。
-			    于是层级由字重（500 vs 400）+ 颜色承担，中间回复（text-chat，默认 15px / text-primary）成为正文主角。
-			    回归守卫：tests/processGroupRendering.test.mjs「组头不得靠填充/字号抢戏」。
-			    data-process-group-head 是 e2e/结构测试的稳定锚点（组头、组体、内容各一个）。 */}
-			<button
-				type="button"
-				data-process-group-head=""
-				className="flex min-h-7 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md pl-1 pr-2 text-left text-chat-row font-medium text-text-tertiary transition-colors duration-fast hover:bg-[color:color-mix(in_srgb,var(--color-text-primary)_4%,transparent)] hover:text-text-secondary focus-visible:-outline-offset-[var(--space-1)] focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
-				aria-expanded={props.open}
-				aria-controls={bodyId}
-				onClick={() => {
+			<ProcessGroupHead
+				group={props.group}
+				running={props.running}
+				open={props.open}
+				bodyId={bodyId}
+				onToggle={(open) => {
 					// 只会变大时才停：收起不会把读者拽走，停了反而要多点一次回底。
 					if (props.open) {
 						pendingInnerReset.current = true;
@@ -333,38 +386,9 @@ export const ProcessGroupStep = memo(function ProcessGroupStep(props: ProcessGro
 						setExpandedRows((prev) => (prev.size === 0 ? prev : new Set()));
 						setMemberGeneration((prev) => prev + 1);
 					}
-					props.onToggle(!props.open);
+					props.onToggle(open);
 				}}
-			>
-				{/* 类别图标：① 不填色——运行中 = 工具身份色图标，已结束 = 中性灰，
-				    两者都不再有底色（底色曾是整屏唯一的实心块，正是「喧宾夺主」的来源） */}
-				<span aria-hidden="true" className={`grid size-[22px] shrink-0 place-items-center rounded-md ${props.running ? "text-[var(--color-tool)]" : "text-text-tertiary"}`}>
-					<Icon size={14} aria-hidden="true" />
-				</span>
-				{props.running ? (
-					/* 文本段：主标签（text-chat-row）与「·」后的 12px 等宽实时详情必须共基线，
-					   否则详情整体高出约 3px、看起来「没纵向居中」（原理解释见 RowText）。
-					   伸缩分工固定：标签 shrink-0（状态词永远完整可读，不被长命令压成省略号），
-					   详情 flex-[1_1_auto] + truncate 吃掉剩余宽度并在尾部截断——
-					   两者都不设 min-w-0 收缩竞争，就不会出现「中间两个词挤在一起/互相盖住」。 */
-					<RowText className="flex-[1_1_auto]">
-						<ShimmerText text={runningLabel} className="shrink-0 whitespace-nowrap" />
-						{detail && (
-							<>
-								<span aria-hidden="true" className="shrink-0 text-text-faint">
-									{t("timeline.processGroup.separator")}
-								</span>
-								<span className="min-w-0 flex-[1_1_auto] truncate font-mono text-chat-detail font-normal text-text-tertiary">{detail}</span>
-							</>
-						)}
-					</RowText>
-				) : (
-					<span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{doneLabel}</span>
-				)}
-				<span aria-hidden="true" className="inline-flex shrink-0 text-text-faint">
-					<ChevronRight size={14} strokeWidth={2.4} aria-hidden="true" className={cn("transition-transform duration-base ease-out-quint", props.open && "rotate-90")} />
-				</span>
-			</button>
+			/>
 
 			<CollapseMotion open={props.open} presence={bodyPresence} overflowVisibleWhenOpen>
 				{/* 组体：缩进 + 竖线沿用现有展开区语言；限高交给内层 scroller。

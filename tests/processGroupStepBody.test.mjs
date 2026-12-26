@@ -40,7 +40,7 @@ const FITTED = { scrollTop: 0, scrollHeight: 400, clientHeight: 400 };
 
 function stepHarness(options = {}) {
 	const host = quickMessageHookHost();
-	const jsx = (type, props) => (type === "virtual-stack" ? { type, props: { ...props, children: props.items.map(props.renderItem) } } : { type, props });
+	const jsx = (type, props) => (type === ProcessGroupHead ? ProcessGroupHead(props) : type === "virtual-stack" ? { type, props: { ...props, children: props.items.map(props.renderItem) } } : { type, props });
 	const calls = { sessionPaused: 0, scrollToBottom: [], restoreAt: [], noted: [], registered: 0, unregistered: 0, engineOptions: [] };
 	const scroller = { ...(options.scroller ?? SCROLLABLE) };
 	const engine = {
@@ -93,7 +93,7 @@ function stepHarness(options = {}) {
 			},
 		},
 	});
-	const { ProcessGroupStep } = load(GROUP_STEP);
+	const { ProcessGroupStep, ProcessGroupHead } = load(GROUP_STEP);
 	// 同一个 props 对象复用：host 的 hook 槽位靠依赖数组判定，重建对象会让每次渲染都重挂 effect。
 	let props = null;
 	const render = () => host.render(() => ProcessGroupStep(props));
